@@ -708,10 +708,14 @@ extension IntegrationSuite {
 
             let configured = container.vm.memoryInBytes
             let mib: UInt64 = 1 << 20
+            // Leave the guest half its memory: too little for the cache fill below, enough to run in.
+            // A target near the guest's own footprint starves vminitd and hangs its RPCs.
+            let target = configured / 2 / mib * mib
 
             // Fill the page cache, which counts toward the container's memory usage but is reclaimable.
+            // Reading a sparse file caches zeroed pages without using disk space.
             let load = try await container.exec("fill-cache") { config in
-                config.arguments = ["sh", "-c", "dd if=/dev/zero of=/root/balloon bs=1M count=128 status=none && sync && cat /root/balloon > /dev/null"]
+                config.arguments = ["sh", "-c", "dd if=/dev/zero of=/root/balloon bs=1M count=0 seek=\(target / mib) status=none && cat /root/balloon > /dev/null"]
             }
             try await load.start()
             let loadStatus = try await load.wait()
@@ -720,12 +724,12 @@ extension IntegrationSuite {
                 throw IntegrationError.assert(msg: "cache fill failed, status \(loadStatus)")
             }
             let before = try await container.statistics(categories: .memory).memory?.usageBytes ?? 0
-            guard before > 128 * mib else {
-                throw IntegrationError.assert(msg: "expected the cache fill to raise usage above 128 MiB, got \(before)")
+            guard before > target else {
+                throw IntegrationError.assert(msg: "expected the cache fill to raise usage above \(target), got \(before)")
             }
 
             // Inflating the balloon forces the guest to reclaim the cache, so usage should drop.
-            try await vm.setTargetVirtualMachineMemory(size: configured / 8 / mib * mib)
+            try await vm.setTargetVirtualMachineMemory(size: target)
             var after = before
             for _ in 0..<50 {
                 try await Task.sleep(for: .milliseconds(100))
